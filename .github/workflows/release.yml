@@ -119,9 +119,16 @@ jobs:
           gh pr merge --auto --squash "${PR_URL}"
           auto_status=$?
           queue_release() {
-            state="$(gh pr view "${PR_URL}" --json state --jq .state)"
+            state=""
+            for _try in 1 2 3 4 5 6; do
+              state="$(gh pr view "${PR_URL}" --json state --jq .state 2>/dev/null || true)"
+              if [ "${state}" = "MERGED" ]; then
+                break
+              fi
+              sleep 10
+            done
             if [ "${state}" != "MERGED" ]; then
-              echo "Pull request is ${state}. A deferred auto-merge does not emit a push event, so no release was queued yet."
+              echo "Pull request is '${state}'. A deferred auto-merge does not emit a push event, so no release was queued yet."
               return 0
             fi
             for _try in 1 2 3 4 5 6; do
