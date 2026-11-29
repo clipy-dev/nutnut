@@ -6,10 +6,16 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release:
+        description: Bump the version on main and publish a GitHub Release
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 concurrency:
   group: nutnut-${{ github.workflow }}-${{ github.ref }}
@@ -111,8 +117,25 @@ jobs:
           gh api -X PATCH "repos/${GITHUB_REPOSITORY}" -f allow_auto_merge=true >/dev/null
           gh pr merge --auto --squash "${PR_URL}"
           auto_status=$?
+          queue_release() {
+            state="$(gh pr view "${PR_URL}" --json state --jq .state)"
+            if [ "${state}" != "MERGED" ]; then
+              echo "Pull request is ${state}. A deferred auto-merge does not emit a push event, so no release was queued yet."
+              return 0
+            fi
+            for _try in 1 2 3 4 5 6; do
+              if gh workflow run "Build APK" --ref main -f release=true; then
+                echo "Queued the release workflow on main."
+                return 0
+              fi
+              sleep 10
+            done
+            echo "::warning::The pull request merged, but the release workflow was not queued."
+            return 0
+          }
           if [ "${auto_status}" -eq 0 ]; then
             echo "Auto-merge is enabled. The pull request merges when checks are green."
+            queue_release
             exit 0
           fi
           echo "gh pr merge --auto exited ${auto_status}. Trying an immediate squash merge."
@@ -120,6 +143,7 @@ jobs:
           merge_status=$?
           if [ "${merge_status}" -eq 0 ]; then
             echo "Pull request squash-merged."
+            queue_release
             exit 0
           fi
           echo "::warning::The pull request was not merged. In the repo settings, turn on Allow auto-merge, set Actions workflow permissions to Read and write, keep squash merges allowed, and let github-actions[bot] bypass branch protection on main if a ruleset requires a pull request."
@@ -128,10 +152,8 @@ jobs:
   release:
     needs: build
     if: |
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      github.actor != 'github-actions[bot]' &&
-      !contains(github.event.head_commit.message, '[nutnut-release]')
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[nutnut-release]'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -185,6 +207,10 @@ jobs:
           HEAD_MESSAGE: ${{ toJson(github.event.head_commit.message) }}
         run: |
           set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            export COMMITS_JSON='[]'
+            export HEAD_MESSAGE="$(python3 -c 'import json,subprocess; print(json.dumps(subprocess.check_output(["git","log","-1","--format=%B"], text=True)))')"
+          fi
           python3 scripts/version_bump.py apply --from-env | tee "${RUNNER_TEMP}/version.txt"
           echo "version=$(cat "${RUNNER_TEMP}/version.txt")" >> "${GITHUB_OUTPUT}"
 
