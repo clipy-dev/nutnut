@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -65,6 +67,23 @@ class VersionBumpTest(unittest.TestCase):
             self.assertIn('val nutnutVersion = "0.1.1"', text)
             self.assertIn("val nutnutVersionCode = 2", text)
             self.assertIn('archivesName.set("nutnut-$nutnutVersion")', text)
+
+    def test_cli_accepts_from_env_after_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gradle = Path(tmp) / "build.gradle.kts"
+            gradle.write_text(SAMPLE, encoding="utf-8")
+            env = os.environ.copy()
+            env["COMMITS_JSON"] = "[]"
+            env["HEAD_MESSAGE"] = json.dumps("fix: cli")
+            script = Path(__file__).resolve().parent / "version_bump.py"
+            result = subprocess.run(
+                [sys.executable, str(script), "apply", "--from-env", "--gradle", str(gradle)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.stdout.strip(), "0.1.1")
 
 
 if __name__ == "__main__":
