@@ -126,20 +126,21 @@ def apply_to_file(path: Path, messages: str) -> str:
     return format_version(updated)
 
 
-def main(argv: list[str] | None = None) -> None:
-    raw = list(sys.argv[1:] if argv is None else argv)
-    from_env = "--from-env" in raw
-    raw = [arg for arg in raw if arg != "--from-env"]
-    parser = argparse.ArgumentParser()
+def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gradle", type=Path, default=GRADLE)
     parser.add_argument("--commits-json", default="")
     parser.add_argument("--head-message", default="")
+    parser.add_argument("--from-env", action="store_true")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("apply")
-    sub.add_parser("classify")
-    args = parser.parse_args(raw)
-    commits_json = os.environ.get("COMMITS_JSON", "") if from_env else args.commits_json
-    head_message = os.environ.get("HEAD_MESSAGE", "") if from_env else args.head_message
+    for name in ("apply", "classify"):
+        _add_common(sub.add_parser(name))
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    commits_json = os.environ.get("COMMITS_JSON", "") if args.from_env else args.commits_json
+    head_message = os.environ.get("HEAD_MESSAGE", "") if args.from_env else args.head_message
     messages = "\x1e".join(
         part
         for part in (messages_from_payload(commits_json), decode_text(head_message))
