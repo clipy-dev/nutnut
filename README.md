@@ -38,13 +38,24 @@ export ANDROID_HOME="$HOME/Android/Sdk"
 ./gradlew :app:assembleDebug
 ```
 
-偵錯 APK 在 `app/build/outputs/apk/debug/`。版本寫在 `app/build.gradle.kts` 的 `nutnutVersion`（`versionName`）與 `nutnutVersionCode`（`versionCode`）。Android 只有在 `versionCode` 變大時才會蓋過已安裝的版本，發新版時兩個都要改。
+偵錯 APK 在 `app/build/outputs/apk/debug/`。版本欄位在 `app/build.gradle.kts` 的 `nutnutVersion`（`versionName`）與 `nutnutVersionCode`（`versionCode`）。合併到 `main` 之後，Actions 會自己提高這兩個欄位、打 tag、建置 APK 並發布。不需要手動下 tag。Android 只有在 `versionCode` 變大時才會蓋過已安裝的版本。
 
-## 簽章與 GitHub Actions
+## 自動合併、發版與簽章
 
-`.github/workflows/release.yml` 會在 push、pull request，以及 `v*` 標籤時建置。標籤（例如 `v0.1.0`）會建立 GitHub Release 並附上 APK。
+`.github/workflows/release.yml`：
 
-正式簽章使用這四個 repository secrets：
+- Pull request：跑單元測試與 debug APK。通過後對同一個 repo 的 PR 執行 `gh pr merge --auto --squash`。若自動合併還沒打開，會再試一次立即 squash merge。
+- 推上 `main`：依 conventional commits 決定版號（`feat!` 或 `BREAKING CHANGE` 升主版、`feat` 升次版、其他升修訂版），`versionCode` 加 1，提交 `chore: release x.y.z [nutnut-release]`，打 `vX.Y.Z`，建置 APK，建立 GitHub Release。
+- 這個發版提交由 `github-actions[bot]` 推上，而且訊息含 `[nutnut-release]`。用預設的 `GITHUB_TOKEN` 推送不會再觸發 workflow，所以不會一直發版。
+- 手動推上 `v*` tag 仍會建置並發布，當作備援。
+
+倉庫必須打開這些設定，否則合併或推版會被 GitHub 拒絕：
+
+1. **Settings → General → Pull Requests → Allow auto-merge**。目前是關閉的。`gh pr merge --auto` 需要它。Squash merge 保持允許。
+2. **Settings → Actions → General → Workflow permissions → Read and write permissions**。Workflow 檔裡的 `contents: write` 與 `pull-requests: write` 不能超過這個上限。發版提交、tag、Release，以及合併 PR 都要用寫入權限。
+3. 若 `main` 有分支保護或 ruleset，而且要求先開 PR 才能推，請讓 **github-actions[bot]** 可以略過（bypass）。發版是直接推上 `main`，不是再開一個 PR。
+
+正式簽章使用這四個 repository secrets。都是選用的：
 
 | Secret | 內容 |
 | --- | --- |
@@ -91,7 +102,7 @@ base64 -w 0 nutnut-release.jks
 
 ## English
 
-NutNut is a native Android coding agent. You point it at an OpenAI-compatible endpoint and a folder on the phone; it streams a reply and can list, read, write, edit, and search files in that folder. The UI is Traditional Chinese, Windows 98 style, written in Kotlin and Jetpack Compose. API keys stay in `EncryptedSharedPreferences`. A foreground service keeps a turn running after you leave the app. GitHub Actions builds an APK and, on a `v*` tag, publishes it. If the release-keystore secrets are absent, the workflow uploads a debug-signed APK instead. See the sections above for signing, limits, and the version fields in `app/build.gradle.kts`.
+NutNut is a native Android coding agent. You point it at an OpenAI-compatible endpoint and a folder on the phone; it streams a reply and can list, read, write, edit, and search files in that folder. The UI is Traditional Chinese, Windows 98 style, written in Kotlin and Jetpack Compose. API keys stay in `EncryptedSharedPreferences`. A foreground service keeps a turn running after you leave the app. GitHub Actions tests pull requests and queues a squash auto-merge. Each push to `main` bumps `versionName` and `versionCode`, tags `vX.Y.Z`, and publishes the APK. The release commit is marked `[nutnut-release]` and is pushed with `GITHUB_TOKEN`, which does not start another workflow run. If the release-keystore secrets are absent, the workflow uploads a debug-signed APK instead. Turn on Allow auto-merge, Actions read and write permissions, and a bypass for `github-actions[bot]` if `main` requires pull requests.
 
 ## 授權
 

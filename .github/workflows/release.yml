@@ -1,24 +1,33 @@
 name: Build APK
 
 on:
+  pull_request:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
-  group: nutnut-${{ github.ref }}
-  cancel-in-progress: true
+  group: nutnut-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    if: |
+      github.event_name == 'pull_request' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[nutnut-release]')) ||
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Version bump tests
+        run: python3 scripts/test_version_bump.py
 
       - uses: actions/setup-java@v4
         with:
@@ -52,11 +61,11 @@ jobs:
             echo "NUTNUT_KEY_PASSWORD=${NUTNUT_KEY_PASSWORD}" >> "${GITHUB_ENV}"
           else
             echo "present=false" >> "${GITHUB_OUTPUT}"
-            echo "Release keystore secrets are missing; a later step will keep the debug-signed APK."
+            echo "Release keystore secrets are missing; the published APK will be debug-signed."
           fi
 
       - name: Assemble release APK
-        if: steps.signing.outputs.present == 'true'
+        if: steps.signing.outputs.present == 'true' && startsWith(github.ref, 'refs/tags/v')
         run: ./gradlew :app:assembleRelease --stacktrace
 
       - name: Collect APK
@@ -75,8 +84,188 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/*.apk --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*.apk --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
+
+  automerge:
+    needs: build
+    if: |
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Queue auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set +e
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}" -f allow_auto_merge=true >/dev/null
+          gh pr merge --auto --squash "${PR_URL}"
+          auto_status=$?
+          if [ "${auto_status}" -eq 0 ]; then
+            echo "Auto-merge is enabled. The pull request merges when checks are green."
+            exit 0
+          fi
+          echo "gh pr merge --auto exited ${auto_status}. Trying an immediate squash merge."
+          gh pr merge --squash "${PR_URL}"
+          merge_status=$?
+          if [ "${merge_status}" -eq 0 ]; then
+            echo "Pull request squash-merged."
+            exit 0
+          fi
+          echo "::warning::The pull request was not merged. In the repo settings, turn on Allow auto-merge, set Actions workflow permissions to Read and write, keep squash merges allowed, and let github-actions[bot] bypass branch protection on main if a ruleset requires a pull request."
+          exit 0
+
+  release:
+    needs: build
+    if: |
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor != 'github-actions[bot]' &&
+      !contains(github.event.head_commit.message, '[nutnut-release]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
         with:
-          files: dist/*.apk
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip when main already moved
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+          mode=bump
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            mode=false
+            echo "origin/main is no longer this commit, so this run will not bump again."
+            tip_msg="$(git log -1 --format=%B origin/main)"
+            if printf '%s\n' "${tip_msg}" | grep -q '\[nutnut-release\]'; then
+              ver="$(printf '%s\n' "${tip_msg}" | sed -n 's/^chore: release \([0-9][0-9.]*\).*/\1/p')"
+              if [ -n "${ver}" ] && ! gh release view "v${ver}" >/dev/null 2>&1; then
+                mode=heal
+                echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+              fi
+            fi
+          fi
+          echo "publish=${mode}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/setup-java@v4
+        if: steps.gate.outputs.publish != 'false'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v4
+        if: steps.gate.outputs.publish != 'false'
+
+      - name: Install SDK packages
+        if: steps.gate.outputs.publish != 'false'
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.gate.outputs.publish != 'false'
+
+      - name: Bump version
+        id: ver
+        if: steps.gate.outputs.publish == 'bump'
+        env:
+          COMMITS_JSON: ${{ toJson(github.event.commits) }}
+          HEAD_MESSAGE: ${{ toJson(github.event.head_commit.message) }}
+        run: |
+          set -euo pipefail
+          python3 scripts/version_bump.py apply --from-env | tee "${RUNNER_TEMP}/version.txt"
+          echo "version=$(cat "${RUNNER_TEMP}/version.txt")" >> "${GITHUB_OUTPUT}"
+
+      - name: Use existing release commit
+        if: steps.gate.outputs.publish == 'heal'
+        run: |
+          git checkout --detach origin/main
+          echo "version=${{ steps.gate.outputs.version }}" >> "${GITHUB_OUTPUT}"
+        id: healver
+
+      - name: Decode release keystore
+        id: signing
+        if: steps.gate.outputs.publish != 'false'
+        env:
+          NUTNUT_KEYSTORE_BASE64: ${{ secrets.NUTNUT_KEYSTORE_BASE64 }}
+          NUTNUT_KEYSTORE_PASSWORD: ${{ secrets.NUTNUT_KEYSTORE_PASSWORD }}
+          NUTNUT_KEY_ALIAS: ${{ secrets.NUTNUT_KEY_ALIAS }}
+          NUTNUT_KEY_PASSWORD: ${{ secrets.NUTNUT_KEY_PASSWORD }}
+        run: |
+          if [ -n "${NUTNUT_KEYSTORE_BASE64}" ] && [ -n "${NUTNUT_KEYSTORE_PASSWORD}" ] && [ -n "${NUTNUT_KEY_ALIAS}" ] && [ -n "${NUTNUT_KEY_PASSWORD}" ]; then
+            echo "${NUTNUT_KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/nutnut-release.jks"
+            echo "present=true" >> "${GITHUB_OUTPUT}"
+            echo "NUTNUT_KEYSTORE_PATH=${RUNNER_TEMP}/nutnut-release.jks" >> "${GITHUB_ENV}"
+            echo "NUTNUT_KEYSTORE_PASSWORD=${NUTNUT_KEYSTORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "NUTNUT_KEY_ALIAS=${NUTNUT_KEY_ALIAS}" >> "${GITHUB_ENV}"
+            echo "NUTNUT_KEY_PASSWORD=${NUTNUT_KEY_PASSWORD}" >> "${GITHUB_ENV}"
+          else
+            echo "present=false" >> "${GITHUB_OUTPUT}"
+            echo "Release keystore secrets are missing; publishing a debug-signed APK."
+          fi
+
+      - name: Assemble signed or debug APK
+        if: steps.gate.outputs.publish != 'false'
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.signing.outputs.present }}" = "true" ]; then
+            ./gradlew :app:assembleRelease --stacktrace
+          else
+            ./gradlew :app:assembleDebug --stacktrace
+          fi
+
+      - name: Commit, tag, and publish
+        if: steps.gate.outputs.publish != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUMPED: ${{ steps.ver.outputs.version }}
+          HEALED: ${{ steps.healver.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="${BUMPED:-${HEALED}}"
+          if [ -z "${version}" ]; then
+            echo "No version to publish."
+            exit 1
+          fi
+          mkdir -p dist
+          if [ "${{ steps.signing.outputs.present }}" = "true" ]; then
+            apk="$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+            cp "${apk}" "dist/nutnut-v${version}.apk"
+          else
+            apk="$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)"
+            cp "${apk}" "dist/nutnut-v${version}-debug.apk"
+          fi
+
+          if [ "${{ steps.gate.outputs.publish }}" = "bump" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/build.gradle.kts
+            git commit -m "chore: release ${version} [nutnut-release]"
+            git tag "v${version}"
+            if ! git push origin HEAD:main; then
+              echo "::error::Push to main was rejected. Allow github-actions[bot] to push release commits, including a branch-protection bypass when main requires a pull request."
+              exit 1
+            fi
+            git push origin "v${version}"
+          fi
+
+          if gh release view "v${version}" >/dev/null 2>&1; then
+            gh release upload "v${version}" dist/*.apk --clobber
+          else
+            gh release create "v${version}" dist/*.apk \
+              --target "$(git rev-parse HEAD)" \
+              --title "v${version}" \
+              --generate-notes
+          fi
