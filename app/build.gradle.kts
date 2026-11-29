@@ -6,8 +6,8 @@ plugins {
 }
 
 // Bump both together. Android installs an update only when versionCode increases.
-val nutnutVersion = "0.1.0"
-val nutnutVersionCode = 1
+val nutnutVersion = "0.1.1"
+val nutnutVersionCode = 2
 
 android {
     namespace = "dev.clipy.nutnut"
